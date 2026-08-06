@@ -1,0 +1,239 @@
+---
+###############################################################################
+#  IBM WAS ND — Application Status Check (Ansible)
+#  Connects to WAS server via SSH → runs wsadmin → prints YES or NO
+#
+#  Usage:
+#    # Check ONE specific application:
+#    ansible-playbook was_check.yml -i "192.168.1.10," \
+#        -e "was_host=192.168.1.10 ssh_user=wasadmin app_name=MyWebApp"
+#
+#    # List ALL applications on the server:
+#    ansible-playbook was_check.yml -i "192.168.1.10," \
+#        -e "was_host=192.168.1.10 ssh_user=wasadmin list_apps=true"
+#
+#    # Use inventory.ini (with multiple servers):
+#    ansible-playbook was_check.yml -i inventory.ini \
+#        -e "app_name=MyWebApp"
+#
+#  Optional extra vars (-e):
+#    was_home    WAS install path      (default: /opt/IBM/WebSphere/AppServer)
+#    profile     WAS profile name      (default: AppSrv01)
+#    soap_port   wsadmin SOAP port     (default: 8880)
+#    list_apps   Set true to list all  (default: false)
+###############################################################################
+
+- name: IBM WAS — Check Application Status
+  hosts: all
+  gather_facts: false
+
+  vars:
+    app_name:  ""                               # pass via -e "app_name=MyWebApp"
+    was_home:  "/opt/IBM/WebSphere/AppServer"
+    profile:   "AppSrv01"
+    soap_port: 8880
+    list_apps: false
+    wsadmin:   "{{ was_home }}/profiles/{{ profile }}/bin/wsadmin.sh"
+    tmp_script: "/tmp/_was_check_{{ ansible_play_hosts | first | replace('.','_') }}.py"
+
+  # ── Input validation ────────────────────────────────────────────────────────
+  pre_tasks:
+    - name: Validate — app_name or list_apps must be provided
+      fail:
+        msg: |
+          No application name given!
+          Run with:  -e "app_name=YourAppName"
+          Or to list all apps:  -e "list_apps=true"
+      when:
+        - not list_apps | bool
+        - app_name == ""
+
+  tasks:
+
+    ##########################################################################
+    # MODE 1 — List ALL deployed applications
+    ##########################################################################
+    - name: "Write list-all-apps Jython script to remote server"
+      when: list_apps | bool
+      copy:
+        dest: "{{ tmp_script }}"
+        mode: "0644"
+        content: |
+          import sys
+          try:
+              apps = AdminControl.queryNames('type=Application,*')
+              if not apps:
+                  print 'NO_APPS'
+                  sys.exit(0)
+              for mbean in str(apps).split('\n'):
+                  mbean = mbean.strip()
+                  if not mbean:
+                      continue
+                  try:
+                      name  = AdminControl.getAttribute(mbean, 'name')
+                      state = AdminControl.getAttribute(mbean, 'state')
+                      answer = 'YES' if str(state).upper() == 'STARTED' else 'NO'
+                      print 'APP|' + str(name) + '|' + str(state) + '|' + answer
+                  except:
+                      pass
+          except Exception, e:
+              print 'ERROR:' + str(e)
+              sys.exit(1)
+
+    - name: "Run wsadmin — list all applications"
+      when: list_apps | bool
+      shell: >
+        {{ wsadmin }}
+        -lang jython
+        -conntype SOAP
+        -host localhost
+        -port {{ soap_port }}
+        -f {{ tmp_script }}
+        2>/dev/null
+      register: list_raw
+      ignore_errors: true
+      changed_when: false
+
+    - name: "Parse list-apps output"
+      when: list_apps | bool
+      set_fact:
+        app_rows: >-
+          {{
+            list_raw.stdout_lines
+            | select('match', '^APP\\|')
+            | map('split', '|')
+            | list
+          }}
+
+    - name: "╔══ ALL APPLICATIONS — YES / NO STATUS ══╗"
+      when: list_apps | bool
+      debug:
+        msg: |
+
+          ╔══════════════════════════════════════════════════════════════╗
+          ║   IBM WAS — All Deployed Applications                        ║
+          ║   Server  : {{ inventory_hostname }}
+          ╠═══════════════════════════════════╤═══════════╤═════════════╣
+          ║  APPLICATION NAME                 │   STATE   │   RUNNING?  ║
+          ╠═══════════════════════════════════╪═══════════╪═════════════╣
+          {% if app_rows | length == 0 %}
+          ║  No applications found (check wsadmin/SOAP connectivity)    ║
+          {% endif %}
+          {% for row in app_rows %}
+          ║  {{ row[1] | truncate(33,True,'…') | ljust(33) }} │ {{ row[2] | ljust(9) }} │  {{ row[3] | ljust(9) }}  ║
+          {% endfor %}
+          ╚═══════════════════════════════════╧═══════════╧═════════════╝
+
+    ##########################################################################
+    # MODE 2 — Check ONE specific application
+    ##########################################################################
+    - name: "Write check-app Jython script to remote server"
+      when: not list_apps | bool
+      copy:
+        dest: "{{ tmp_script }}"
+        mode: "0644"
+        content: |
+          import sys
+          app_name = '{{ app_name }}'
+          try:
+              mbean = AdminControl.queryNames('type=Application,name=' + app_name + ',*')
+              if not mbean:
+                  print 'STATUS:NOT_FOUND'
+                  sys.exit(1)
+              state = AdminControl.getAttribute(mbean, 'state')
+              print 'STATUS:' + str(state)
+              if str(state).upper() == 'STARTED':
+                  sys.exit(0)
+              else:
+                  sys.exit(1)
+          except Exception, e:
+              print 'STATUS:ERROR:' + str(e)
+              sys.exit(1)
+
+    - name: "Run wsadmin — check application '{{ app_name }}'"
+      when: not list_apps | bool
+      shell: >
+        {{ wsadmin }}
+        -lang jython
+        -conntype SOAP
+        -host localhost
+        -port {{ soap_port }}
+        -f {{ tmp_script }}
+        2>/dev/null
+      register: check_raw
+      ignore_errors: true
+      changed_when: false
+
+    - name: "Parse result"
+      when: not list_apps | bool
+      set_fact:
+        status_line: >-
+          {{
+            check_raw.stdout_lines
+            | select('match', '^STATUS:')
+            | list | last | default('STATUS:UNKNOWN')
+          }}
+        app_running: "{{ 'STATUS:STARTED' in check_raw.stdout }}"
+        app_answer:  "{{ 'YES' if 'STATUS:STARTED' in check_raw.stdout else 'NO' }}"
+
+    - name: "╔══ APPLICATION STATUS ══╗"
+      when: not list_apps | bool
+      debug:
+        msg: |
+
+          ╔══════════════════════════════════════════════════════╗
+          ║         IBM WAS — Application Status Check           ║
+          ╠══════════════════════════════════════════════════════╣
+          ║  Server      : {{ inventory_hostname | ljust(40) }}║
+          ║  Profile     : {{ profile | ljust(40) }}║
+          ║  Application : {{ app_name | ljust(40) }}║
+          ╠══════════════════════════════════════════════════════╣
+          {% if app_running | bool %}
+          ║  Status      :  YES  ✔   Application is RUNNING     ║
+          {% elif 'NOT_FOUND' in status_line %}
+          ║  Status      :  NOT_FOUND  ⚠  App not deployed      ║
+          {% elif 'ERROR' in status_line %}
+          ║  Status      :  ERROR  ✘  Check wsadmin/SOAP port   ║
+          {% else %}
+          ║  Status      :  NO   ✘   Application is STOPPED     ║
+          {% endif %}
+          ╚══════════════════════════════════════════════════════╝
+
+          ANSWER: {{ app_answer }}
+
+    ##########################################################################
+    # Cleanup temp script
+    ##########################################################################
+    - name: Remove temp wsadmin script
+      file:
+        path: "{{ tmp_script }}"
+        state: absent
+      ignore_errors: true
+
+###############################################################################
+# Summary across all servers (if inventory has multiple hosts)
+###############################################################################
+- name: Summary across all WAS servers
+  hosts: localhost
+  gather_facts: false
+
+  tasks:
+    - name: "╔══ SUMMARY — All Servers ══╗"
+      when: groups['all'] | length > 1
+      debug:
+        msg: |
+
+          ═══════════════════════════════════════════════════════════════
+           IBM WAS STATUS SUMMARY
+          ═══════════════════════════════════════════════════════════════
+          {% for host in groups['all'] %}
+          {% set answer = hostvars[host].app_answer | default('UNKNOWN') %}
+          {% if answer == 'YES' %}
+           ✔  {{ host | ljust(30) }} → YES  (RUNNING)
+          {% elif answer == 'NO' %}
+           ✘  {{ host | ljust(30) }} → NO   (STOPPED)
+          {% else %}
+           ?  {{ host | ljust(30) }} → {{ answer }}
+          {% endif %}
+          {% endfor %}
+          ═══════════════════════════════════════════════════════════════
